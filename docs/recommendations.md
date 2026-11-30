@@ -21,7 +21,8 @@ extension reload to load a new content script.
 
 Deliveries are at least 30 minutes apart and alternate between new Indeed
 recommendations and saved **To apply** reminders when both sources are ready.
-If one source has no ready jobs, the other fills the slot.
+If the next source has no eligible jobs, the other fills the slot. When its
+eligible jobs are all still being checked, delivery waits for a later poll.
 The next source and reminder rotation persist across restarts. Reminders use the
 same eligible Indeed analyses as the To apply list: **Use as is** and **Edit CV**,
 excluding applied, unsuitable, Indeed-dismissed and known expired jobs. Previously

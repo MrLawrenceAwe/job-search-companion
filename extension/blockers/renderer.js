@@ -171,6 +171,10 @@
       }
       const result = getCurrentResult();
       const check = checks.get(selection.signature);
+      const checkerAvailable = canCheck(checkerState);
+      const unavailableReason = checkerState?.pausedReason || checkerState?.error ||
+        (!checkerState?.settings.enabled ? "Blocker checks off" :
+          checkerAvailable ? null : "Connect ChatGPT plan usage in extension settings to check this job.");
       const renderState = {
         challenges: challenges.map(({ challenge, status, error }) => ({ challenge, status, error })),
         jobId: selection.jobId,
@@ -178,10 +182,7 @@
         check,
         checkedAt: result?.checkedAt,
         overriddenRequirementQuotes: result?.overriddenRequirementQuotes,
-        enabled: checkerState?.settings.enabled,
-        canCheck: canCheck(checkerState),
-        pausedReason: checkerState?.pausedReason,
-        error: checkerState?.error,
+        unavailableReason,
       };
       const renderSignature = JSON.stringify(renderState);
       if (panel && panel.dataset.signature === renderSignature) return;
@@ -196,16 +197,13 @@
       panel.dataset.signature = renderSignature;
       panel.setAttribute("aria-label", "Job Search Companion blocker check");
       if (result) panel.classList.add(`jsc-${presentation(result).outcome}`);
-      let label = result
+      const label = result
         ? "Blocker check"
         : check?.status === "checking"
           ? "Checking blockers…"
           : check?.status === "queued"
             ? "Waiting to check…"
-            : check?.error ||
-              checkerState?.pausedReason ||
-              checkerState?.error ||
-              (!checkerState?.settings.enabled ? "Blocker checks off" : "Not checked yet");
+            : unavailableReason || check?.error || "Not checked yet";
       const pendingChallenges = challenges.filter((entry) => ["queued", "reviewing"].includes(entry.status));
       const busy = ["checking", "queued"].includes(check?.status) || pendingChallenges.length > 0;
       panel.append(element("strong", label));
@@ -215,6 +213,8 @@
       for (const entry of challenges.filter((entry) => entry.error))
         panel.append(element("p", `${entry.challenge.requirementQuote}: ${entry.error}`, "jsc-blocker-error"));
       if (result && check?.error) panel.append(element("p", check.error, "jsc-blocker-error"));
+      if (result && unavailableReason && unavailableReason !== check?.error)
+        panel.append(element("p", unavailableReason));
       if (result) {
         const results = element("details", null, "jsc-blocker-results");
         results.open = Boolean(keepResultsOpen);
@@ -257,7 +257,7 @@
       }
       const controls = element("div", null, "jsc-blocker-controls");
       const checkButton = button(result ? "Recheck" : "Check now", () => void startCheck({ bypassCache: true, allowHidden: true }));
-      checkButton.disabled = busy || !canCheck(checkerState);
+      checkButton.disabled = busy || !checkerAvailable;
       controls.append(checkButton);
       panel.append(controls);
       findings.append(panel);

@@ -192,6 +192,7 @@ test("paused and disconnected checks disable manual controls and recover after s
     fixture.status.connectionStatus.planUsageEnabled = false;
     fixture.setHidden(false);
     await waitUntil(() => checkButton().disabled);
+    assert.match(doc.querySelector(".jsc-blocker-panel").textContent, /Connect ChatGPT plan usage in extension settings/);
     checkButton().click();
     assert.equal(fixture.calls.length, 0);
 

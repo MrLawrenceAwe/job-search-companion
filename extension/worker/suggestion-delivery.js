@@ -82,13 +82,18 @@
         eligible.push(job);
         if (eligible.length >= contract.maximumSuggestions) break;
       }
-      const select = async (source) => (await Promise.all((source === "toApply"
+      const readCandidates = (source) => Promise.all((source === "toApply"
         ? toApply.slice(0, contract.maximumSuggestions) : eligible).map(async (job) => ({
           ...job, suggestionKind: source, blockerCheck: await readCheck(job),
-        })))).filter((job) => job.blockerCheck.status !== "checking");
+        })));
       let source = state.nextSource === "toApply" ? "toApply" : "new";
-      let jobs = await select(source);
-      if (!jobs.length) { source = source === "new" ? "toApply" : "new"; jobs = await select(source); }
+      let candidates = await readCandidates(source);
+      // A pending check must not let the other source take the delivery slot.
+      if (!candidates.length) {
+        source = source === "new" ? "toApply" : "new";
+        candidates = await readCandidates(source);
+      }
+      const jobs = candidates.filter((job) => job.blockerCheck.status !== "checking");
       if (!jobs.length) return { ok: true };
       if ((await chrome.storage.local.get(enabledKey))[enabledKey] === false) return { ok: true };
       const deliveryId = crypto.randomUUID();

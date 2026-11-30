@@ -227,6 +227,21 @@ const saveToApply = (fixture, id, verdict = "use as-is") => {
   fixture.saved[`job-title:indeed:${id}`] = `Saved ${id}`;
 };
 
+test("a pending new suggestion keeps its turn ahead of a ready saved reminder", async () => {
+  const fixture = await setup({ checkStatus: "checking" });
+  saveToApply(fixture, "saved1111");
+
+  assert.equal((await fixture.poll()).jobs, undefined);
+  assert.equal(fixture.saved["indeed-suggestion-state"], undefined);
+
+  fixture.advance(60_000);
+  fixture.check("completed");
+  assert.equal((await fixture.poll()).jobs[0].suggestionKind, "new");
+
+  fixture.advance(30 * 60_000);
+  assert.equal((await fixture.poll()).jobs[0].suggestionKind, "toApply");
+});
+
 test("deliveries alternate between fresh jobs and saved To apply reminders, reopening existing analyses", async () => {
   const fixture = await setup({ jobs: [job("fixture111"), job("fixture112")] });
   saveToApply(fixture, "saved1111");
