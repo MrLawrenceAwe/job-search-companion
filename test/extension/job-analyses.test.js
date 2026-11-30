@@ -14,7 +14,13 @@ const fixture = async (t, saved = {}) => {
   const { window } = dom;
   let storageChange;
   const messages = [];
+  const intervals = [];
   const toasts = [];
+  const setInterval = window.setInterval.bind(window);
+  window.setInterval = (fn, delay) => {
+    intervals.push(delay);
+    return setInterval(fn, delay);
+  };
   window.chrome = {
     storage: { local: { get: async () => saved }, onChanged: { addListener: (fn) => { storageChange = fn; } } },
     runtime: { sendMessage: (message, callback) => { messages.push(message); callback({ ok: true }); } },
@@ -26,7 +32,7 @@ const fixture = async (t, saved = {}) => {
   companion.jobs.resolvePageJobUrl = () => jobUrl;
   companion.showToast = (...args) => toasts.push(args);
   await runScriptsInDom(window, ["page-decorations.js", "storage-observer.js", "job-analysis-store.js", "job-analyses.js"]);
-  return { window, messages, toasts, change: (changes) => storageChange(changes, "local") };
+  return { window, messages, intervals, toasts, change: (changes) => storageChange(changes, "local") };
 };
 
 test("a completed analysis renders on the card and detail pane and opens through the bridge", async (t) => {
@@ -84,20 +90,27 @@ for (const [verdict, color, label] of [
 test("Indeed shows pending markers on cards and details, then replaces them when complete", async (t) => {
   const pendingKey = "pending-job-analyses";
   const { window, change } = await fixture(t);
-  let completed = false;
-  window.chrome.runtime.sendMessage = (message, callback) => {
-    assert.equal(message.type, "SYNC_JOB_ANALYSES");
-    change(completed
-      ? { [pendingKey]: { newValue: [] }, [key]: { newValue: record } }
-      : { [pendingKey]: { newValue: [{ jobUrl, startedAt: new Date().toISOString() }] } });
-    callback({ ok: true });
-  };
-  await waitUntil(() => window.document.querySelectorAll(".jsc-analysing-marker").length === 2, { attempts: 200, intervalMs: 20 });
+  change({ [pendingKey]: { newValue: [{ jobUrl, startedAt: new Date().toISOString() }] } });
+  await waitUntil(() => window.document.querySelectorAll(".jsc-analysing-marker").length === 2);
   assert.equal(window.document.querySelector(".jsc-analysing-marker").textContent, "Analysing…");
   assert.equal(window.document.querySelector(".jsc-analyzed-badge"), null);
-  completed = true;
-  await waitUntil(() => window.document.querySelector(".jsc-analyzed-badge"), { attempts: 200, intervalMs: 20 });
+  change({ [pendingKey]: { newValue: [] }, [key]: { newValue: record } });
+  await waitUntil(() => window.document.querySelector(".jsc-analyzed-badge"));
   assert.equal(window.document.querySelector(".jsc-analysing-marker"), null);
+});
+
+test("idle Indeed pages leave periodic analysis sync to the worker alarm", async (t) => {
+  const { window, messages, intervals } = await fixture(t);
+  assert.ok(messages.some((message) => message.type === "SYNC_JOB_ANALYSES"));
+  assert.deepEqual(intervals, []);
+  messages.length = 0;
+  Object.defineProperty(window.document, "visibilityState", { configurable: true, value: "hidden" });
+  window.document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.equal(messages.length, 0);
+  Object.defineProperty(window.document, "visibilityState", { value: "visible" });
+  window.document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.deepEqual(messages.map(({ type }) => type), ["SYNC_JOB_ANALYSES"]);
+  assert.deepEqual(intervals, []);
 });
 
 test("pending markers clear when removed and do not show for expired requests", async (t) => {

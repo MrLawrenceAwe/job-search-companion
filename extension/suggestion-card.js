@@ -25,7 +25,13 @@
     const generation = settingGeneration;
     try {
       const response = await chrome.runtime.sendMessage({ type: messages.pollSuggestion });
-      if (response?.jobs?.length && enabled && !suspended && generation === settingGeneration && document.visibilityState === "visible") show(response.jobs);
+      if (!response?.jobs?.length || !response.deliveryId) return;
+      const { jobs, deliveryId } = response;
+      const confirm = (shown) => chrome.runtime.sendMessage({ type: messages.confirmSuggestion, deliveryId, shown });
+      if (enabled && !suspended && generation === settingGeneration && document.visibilityState === "visible") {
+        const confirmation = await show(jobs, deliveryId, confirm);
+        if (!confirmation?.ok) close();
+      } else await confirm(false);
     } catch { stopped = true; }
     finally { polling = false; }
   };
@@ -44,7 +50,7 @@
       feedback.textContent = client.failureMessage(error, accepted).message;
     }
   };
-  const show = (jobs) => {
+  const show = (jobs, deliveryId, confirm) => {
     let index = 0;
     host = document.createElement("div");
     host.id = "jsc-suggestion-host";
@@ -64,7 +70,8 @@
           busy = true;
           for (const control of article.querySelectorAll("button")) control.disabled = true;
           try {
-            const response = await chrome.runtime.sendMessage({ type: messages.actOnSuggestion, action, hours, jobUrl: job.jobUrl });
+            if (!(await confirmed)?.ok || !host || !enabled) return;
+            const response = await chrome.runtime.sendMessage({ type: messages.actOnSuggestion, deliveryId, action, hours, jobUrl: job.jobUrl });
             if (!response || (action !== "analyse" && !response.ok)) throw Object.assign(new Error(response?.error || "Couldn’t complete that action. Please try again."), { definiteFailure: Boolean(response) });
             if (!host || !enabled) return;
             const advance = () => {
@@ -97,6 +104,8 @@
     render();
     document.documentElement.append(host);
     // Deliberately no focus(), dialog, alert, sound, scroll, or foreground navigation.
+    const confirmed = confirm(true).catch(() => ({ ok: false }));
+    return confirmed;
   };
   document.addEventListener("visibilitychange", poll);
   let timer = null;

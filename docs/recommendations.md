@@ -74,8 +74,10 @@ The card provides:
   The deadline is persisted across browser/worker restarts. Collection continues.
 
 Applied, unsuitable and known Indeed applied/dismissed jobs are omitted.
-New suggestions already offered are skipped for 30 days, with a history of up to
-1,000 jobs. Saved To apply reminders use the separate rotation described above.
+New suggestions shown on a visible page are skipped for 30 days, with a history
+of up to 1,000 jobs. If the page leaves before the card is shown, those jobs can
+be offered again. Cards shown in different tabs remain actionable independently.
+Saved To apply reminders use the separate rotation described above.
 Turn off **Show job suggestions and reminders** in extension settings to disable
 card delivery immediately. Pause the Codex schedule to stop collection.
 

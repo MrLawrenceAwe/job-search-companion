@@ -2,6 +2,7 @@
   globalThis.jobSearchContracts ??= {};
   globalThis.jobSearchContracts.messages = Object.freeze({
     pollSuggestion: "POLL_JOB_SUGGESTION",
+    confirmSuggestion: "CONFIRM_JOB_SUGGESTION",
     actOnSuggestion: "ACT_ON_JOB_SUGGESTION",
     submitCvFitTask: "SUBMIT_CV_FIT_TASK",
     getCvFitSubmissionStatus: "GET_CV_FIT_SUBMISSION_STATUS",

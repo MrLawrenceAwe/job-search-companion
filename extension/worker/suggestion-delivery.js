@@ -9,8 +9,16 @@
     const storageKeys = globalThis.jobSearchContracts.jobStorageKeys;
     const analyses = globalThis.jobSearchContracts.jobAnalyses;
     const eligibility = globalThis.jobSearchContracts.indeedToApply;
+    const offerTimeoutMs = 15_000;
+    const deliveryLifetimeMs = 24 * 60 * 60_000;
+    let offer = null;
     const trusted = (sender) => sender.id === chrome.runtime.id && sender.frameId === 0
       && Number.isInteger(sender.tab?.id) && /^https?:\/\//.test(sender.url || "");
+    const matchesSender = (delivery, sender) => delivery?.tabId === sender.tab.id
+      && delivery.documentId === sender.documentId;
+    const recentEntries = (history) => Object.fromEntries(
+      Object.entries(history).sort((a, b) => b[1] - a[1]).slice(0, 1000),
+    );
     const readCheck = async (job) => {
       try {
         const key = new URL(job.jobUrl).searchParams.get("jk");
@@ -33,6 +41,8 @@
     };
     const poll = async (sender) => {
       if (!bridgeConfig.bridgeToken) return { ok: true };
+      if (offer && Date.now() - offer.createdAt < offerTimeoutMs) return { ok: true };
+      offer = null;
       const saved = await chrome.storage.local.get([stateKey, enabledKey]);
       if (saved[enabledKey] === false) return { ok: true };
       const now = Date.now();
@@ -81,21 +91,39 @@
       if (!jobs.length) { source = source === "new" ? "toApply" : "new"; jobs = await select(source); }
       if (!jobs.length) return { ok: true };
       if ((await chrome.storage.local.get(enabledKey))[enabledKey] === false) return { ok: true };
+      const deliveryId = crypto.randomUUID();
+      offer = { deliveryId, jobs, source, history, tabId: sender.tab.id, documentId: sender.documentId, createdAt: Date.now() };
+      return { ok: true, jobs, deliveryId };
+    };
+    const confirm = async (message, sender) => {
+      if (!matchesSender(offer, sender) || offer.deliveryId !== message.deliveryId
+        || Date.now() - offer.createdAt >= offerTimeoutMs) return { ok: false };
+      const { jobs, source, history, tabId, documentId } = offer;
+      offer = null;
+      if (message.shown !== true) return { ok: true };
+
+      const now = Date.now();
+      const state = (await chrome.storage.local.get(stateKey))[stateKey] || {};
       const reminderHistory = { ...state.reminderHistory };
       for (const job of jobs) {
         const identity = identityFromUrl(new URL(job.jobUrl));
         if (source === "toApply") reminderHistory[job.jobUrl] = now;
         else history[identity.id] = now;
       }
-      const bounded = Object.fromEntries(Object.entries(history).sort((a, b) => b[1] - a[1]).slice(0, 1000));
+      const deliveries = Object.fromEntries(Object.entries(state.deliveries || {})
+        .filter(([, delivery]) => now - delivery.shownAt < deliveryLifetimeMs));
+      deliveries[message.deliveryId] = {
+        tabId, documentId, shownAt: now,
+        jobs: jobs.map(({ jobUrl, suggestionKind }) => ({ jobUrl, suggestionKind })),
+      };
       await chrome.storage.local.set({ [stateKey]: {
-        lastSuggestedAt: now, history: bounded,
+        snoozedUntil: state.snoozedUntil || 0,
+        lastSuggestedAt: now, history: recentEntries(history),
         nextSource: source === "new" ? "toApply" : "new",
-        reminderHistory: Object.fromEntries(toApply.filter((job) => reminderHistory[job.jobUrl])
-          .slice(0, 1000).map((job) => [job.jobUrl, reminderHistory[job.jobUrl]])),
-        pending: { tabId: sender.tab.id, jobs, shownAt: now },
+        reminderHistory: recentEntries(reminderHistory),
+        deliveries,
       } });
-      return { ok: true, jobs };
+      return { ok: true };
     };
     const act = async (message, sender) => {
       if (!["open", "analyse", "review", "unsuitable", "dismiss", "snooze"].includes(message.action)) return { ok: false };
@@ -103,17 +131,22 @@
         return { ok: false };
       const saved = await chrome.storage.local.get(stateKey);
       const state = saved[stateKey];
-      const pending = state?.pending;
-      const job = pending?.jobs?.find((item) => item.jobUrl === message.jobUrl);
-      if (pending?.tabId !== sender.tab.id || !job
-        || Date.now() - pending.shownAt > 24 * 60 * 60_000) return { ok: message.action === "dismiss" };
+      const deliveryId = message.deliveryId;
+      const delivery = Object.hasOwn(state?.deliveries || {}, deliveryId) && state.deliveries[deliveryId];
+      const job = delivery?.jobs?.find((item) => item.jobUrl === message.jobUrl);
+      if (!matchesSender(delivery, sender) || !job
+        || Date.now() - delivery.shownAt >= deliveryLifetimeMs) return { ok: message.action === "dismiss" };
       if (message.action === "review" && job.suggestionKind !== "toApply") return { ok: false };
       // Consume before effects so double-clicks cannot duplicate analysis submissions.
-      const remaining = pending.jobs.filter((item) => item.jobUrl !== job.jobUrl);
+      const remaining = delivery.jobs.filter((item) => item.jobUrl !== job.jobUrl);
+      const deliveries = { ...state.deliveries };
+      if (message.action === "snooze" || !remaining.length) delete deliveries[deliveryId];
+      else deliveries[deliveryId] = { ...delivery, jobs: remaining };
       await chrome.storage.local.set({ [stateKey]: { ...state,
-        pending: message.action === "snooze" || !remaining.length ? null : { ...pending, jobs: remaining },
+        deliveries,
         ...(message.action === "snooze" ? { snoozedUntil: Date.now() + message.hours * 60 * 60_000 } : {}),
       } });
+      if (message.action === "snooze") offer = null;
       try {
         if (message.action === "open") await chrome.tabs.create({ url: job.jobUrl });
         if (message.action === "unsuitable") {
@@ -132,21 +165,23 @@
         return { ok: false, error: "Couldn’t complete that action. Please try again." };
       }
     };
-    // Polling and actions share one guard, including action rollback.
+    // Serialize delivery confirmations with polling and actions, including action rollback.
     let inFlight = null;
     const handleMessage = (message, sender, sendResponse) => {
-      if (![messages.pollSuggestion, messages.actOnSuggestion].includes(message?.type)) return false;
+      if (![messages.pollSuggestion, messages.confirmSuggestion, messages.actOnSuggestion].includes(message?.type)) return false;
       if (!trusted(sender)) { sendResponse({ ok: false }); return false; }
       const isPoll = message.type === messages.pollSuggestion;
-      if (inFlight) {
+      const isConfirmation = message.type === messages.confirmSuggestion;
+      if (inFlight && !isConfirmation) {
         sendResponse({ ok: isPoll });
         return false;
       }
-      const request = (isPoll ? poll(sender) : act(message, sender))
-        .finally(() => { inFlight = null; });
+      const request = (isConfirmation ? Promise.resolve(inFlight).catch(() => {}).then(() => confirm(message, sender))
+        : isPoll ? poll(sender) : act(message, sender))
+        .finally(() => { if (inFlight === request) inFlight = null; });
       inFlight = request;
-      request.then(sendResponse, () => sendResponse(message.type === messages.actOnSuggestion
-        ? { ok: false, error: "Couldn’t complete that action. Please try again." } : { ok: true }));
+      request.then(sendResponse, () => sendResponse(isPoll
+        ? { ok: true } : { ok: false, error: "Couldn’t complete that action. Please try again." }));
       return true;
     };
     return { handleMessage };

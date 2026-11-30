@@ -86,21 +86,8 @@
       void chrome.runtime.lastError;
     });
   };
-  let foregroundTimer;
-  const stopForegroundSync = () => {
-    clearInterval(foregroundTimer);
-    foregroundTimer = undefined;
-  };
-  const syncVisiblePage = () => {
-    stopForegroundSync();
-    if (document.visibilityState === "hidden") return;
-    sync();
-    if (companion.platform === "indeed")
-      foregroundTimer = setInterval(sync, 500);
-  };
-  document.addEventListener("visibilitychange", syncVisiblePage);
-  window.addEventListener("pageshow", syncVisiblePage);
-  window.addEventListener("pagehide", stopForegroundSync);
+  document.addEventListener("visibilitychange", sync);
+  window.addEventListener("pageshow", sync);
   companion.pageDecorations.register(render, ready);
-  syncVisiblePage();
+  sync();
 })();

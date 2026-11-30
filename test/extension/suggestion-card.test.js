@@ -14,15 +14,15 @@ const render = async (t, blockerCheck, multiple = false, suggestionKind = "new")
   dom.window.chrome = { storage: {
     local: { get: async () => ({}) },
     onChanged: { addListener: (listener) => { onStorageChange = listener; } },
-  }, runtime: { sendMessage: async () => ({ ok: true, jobs: [{
+  }, runtime: { sendMessage: async ({ type }) => type !== "POLL_JOB_SUGGESTION" ? { ok: true } : ({ ok: true, deliveryId: "offer-1", jobs: [{
     jobUrl: "https://uk.indeed.com/viewjob?jk=fixture111", title: '<img src=x onerror="alert(1)"> Support',
     company: "Example", location: "London", pay: "£30,000", blockerCheck, suggestionKind, analysisLabel: "Edit CV",
   }] }) } };
   if (multiple) {
     const send = dom.window.chrome.runtime.sendMessage;
-    dom.window.chrome.runtime.sendMessage = async () => {
-      const response = await send();
-      response.jobs.push({ ...response.jobs[0], title: "Second local job", jobUrl: "https://uk.indeed.com/viewjob?jk=fixture222" });
+    dom.window.chrome.runtime.sendMessage = async (message) => {
+      const response = await send(message);
+      response.jobs?.push({ ...response.jobs[0], title: "Second local job", jobUrl: "https://uk.indeed.com/viewjob?jk=fixture222" });
       return response;
     };
   }
@@ -98,12 +98,18 @@ test("disabling during a pending poll prevents its response rendering", async (t
   const { window, document, onStorageChange } = await render(t, { status: "unavailable" });
   onStorageChange({ "indeed-recommendations-enabled": { newValue: false } }, "local");
   let finish;
-  window.chrome.runtime.sendMessage = () => new Promise((resolve) => { finish = resolve; });
+  const confirmations = [];
+  window.chrome.runtime.sendMessage = (message) => {
+    if (message.type === "POLL_JOB_SUGGESTION") return new Promise((resolve) => { finish = resolve; });
+    confirmations.push({ ...message });
+    return Promise.resolve({ ok: true });
+  };
   onStorageChange({ "indeed-recommendations-enabled": { newValue: true } }, "local");
   onStorageChange({ "indeed-recommendations-enabled": { newValue: false } }, "local");
-  finish({ jobs: [{ title: "Must not render" }] });
+  finish({ deliveryId: "discarded", jobs: [{ title: "Must not render" }] });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(document.getElementById("jsc-suggestion-host"), null);
+  assert.deepEqual(confirmations, [{ type: "CONFIRM_JOB_SUGGESTION", deliveryId: "discarded", shown: false }]);
 });
 
 

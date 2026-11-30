@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import test from "node:test";
 import vm from "node:vm";
 import { runScriptsInVm } from "../../../test-support/extension-scripts.js";
 
 const job = (id) => ({ jobUrl: `https://uk.indeed.com/viewjob?jk=${id}`, title: "Support advisor", company: "Example", location: "London", pay: "£30,000" });
-const sender = { id: "test-extension", frameId: 0, tab: { id: 7 }, url: "https://example.org/" };
+const sender = { id: "test-extension", frameId: 0, tab: { id: 7 }, documentId: "document-a", url: "https://example.org/" };
 const setup = async ({ jobs = [job("fixture111")], status = "ready", age = 0, checkStatus = "completed", responseJobId = null, findings = [], beforeRequest = async () => {} } = {}) => {
   const saved = {};
   const opened = [];
@@ -12,7 +13,7 @@ const setup = async ({ jobs = [job("fixture111")], status = "ready", age = 0, ch
   const reviews = [];
   let now = Date.now();
   const batch = { status, collectedAt: new Date(now - age).toISOString(), jobs };
-  const context = vm.createContext({ URL, Date: class extends Date { static now() { return now; } }, chrome: {
+  const context = vm.createContext({ URL, crypto: webcrypto, Date: class extends Date { static now() { return now; } }, chrome: {
     storage: { local: {
       get: async (keys) => Object.fromEntries((keys === null ? Object.keys(saved) : Array.isArray(keys) ? keys : [keys]).filter((key) => key in saved).map((key) => [key, saved[key]])),
       set: async (values) => Object.assign(saved, values),
@@ -41,15 +42,27 @@ const setup = async ({ jobs = [job("fixture111")], status = "ready", age = 0, ch
   const service = context.jobSearchWorkerModules.createSuggestionDeliveryService({
     bridgeConfig, requestBridgeJson, startCvFitSubmission: cvFit.start, openAnalysis: analyses.open,
   });
-  const send = (message, origin = sender) => new Promise((resolve) => service.handleMessage(message, origin, resolve));
-  return { saved, opened, submissions, reviews, send,
+  let latestDeliveryId;
+  const send = (message, origin = sender) => new Promise((resolve) =>
+    service.handleMessage({ deliveryId: latestDeliveryId, ...message }, origin, resolve));
+  const requestOffer = (origin) => send({ type: "POLL_JOB_SUGGESTION" }, origin);
+  const confirm = (deliveryId, shown, origin) => send({ type: "CONFIRM_JOB_SUGGESTION", deliveryId, shown }, origin);
+  return { saved, opened, submissions, reviews, send, requestOffer, confirm,
+    deliveries: () => saved["indeed-suggestion-state"]?.deliveries,
+    async poll(origin) {
+      const offer = await requestOffer(origin);
+      if (offer.deliveryId) {
+        assert.equal((await confirm(offer.deliveryId, true, origin)).ok, true);
+        latestDeliveryId = offer.deliveryId;
+      }
+      return offer;
+    },
     savedResult: (overrides = {}) => ({ ...checkIdentity("fixture111"),
       checkerVersion: context.jobSearchContracts.blockers.version,
       outcome: findings.length ? "blocker" : "no_blockers_found",
       findings: findings.map((finding) => ({ ...finding, kind: "blocker",
         suggestedChallenge: "Please reconsider this requirement.", evidenceFacts: [] })),
       ...overrides }),
-    poll: () => send({ type: "POLL_JOB_SUGGESTION" }),
     act: (action, origin = sender) => send({ type: "ACT_ON_JOB_SUGGESTION", action, jobUrl: jobs[0].jobUrl }, origin),
     check: (value) => { currentCheck = value; },
     advance: (ms) => { now += ms; batch.collectedAt = new Date(now).toISOString(); } };
@@ -95,6 +108,37 @@ test("cards respect the persistent cooldown and deduplicate across polls", async
   assert.equal((await fixture.poll()).jobs[0].jobUrl, job("fixture115").jobUrl);
 });
 
+test("a later delivery leaves another tab's existing card actionable", async () => {
+  const fixture = await setup({ jobs: Array.from({ length: 6 }, (_, i) => job(`fixture11${i}`)) });
+  const otherTab = { ...sender, tab: { id: 8 }, documentId: "document-b" };
+  const first = await fixture.poll();
+  fixture.advance(30 * 60_000);
+  const second = await fixture.poll(otherTab);
+  const open = (delivery, origin) => fixture.send({ type: "ACT_ON_JOB_SUGGESTION",
+    action: "open", deliveryId: delivery.deliveryId, jobUrl: delivery.jobs[0].jobUrl }, origin);
+  assert.equal((await open(first, { ...sender, documentId: "other-document" })).ok, false);
+  assert.equal((await open(first, sender)).ok, true);
+  assert.equal((await open(second, otherTab)).ok, true);
+  assert.deepEqual(fixture.opened.map(({ url }) => url), [first.jobs[0].jobUrl, second.jobs[0].jobUrl]);
+});
+
+test("declined and abandoned offers leave history and cooldown untouched", async () => {
+  const fixture = await setup();
+  const otherTab = { ...sender, tab: { id: 8 }, documentId: "document-b" };
+  const first = await fixture.requestOffer();
+  assert.equal((await fixture.confirm(first.deliveryId, true, otherTab)).ok, false);
+  assert.equal((await fixture.requestOffer(otherTab)).jobs, undefined);
+  assert.equal((await fixture.confirm(first.deliveryId, false)).ok, true);
+  assert.equal(fixture.saved["indeed-suggestion-state"], undefined);
+  const abandoned = await fixture.requestOffer(otherTab);
+  assert.equal(abandoned.jobs[0].jobUrl, first.jobs[0].jobUrl);
+  fixture.advance(15_000);
+  assert.equal((await fixture.confirm(abandoned.deliveryId, true, otherTab)).ok, false);
+  const delivered = await fixture.poll();
+  assert.equal(delivered.jobs[0].jobUrl, first.jobs[0].jobUrl);
+  assert.equal((await fixture.requestOffer(otherTab)).jobs, undefined);
+});
+
 test("local and fully remote jobs lead a multi-job stack while preserving feed order within priority", async () => {
   const jobs = [
     { ...job("fixture111"), title: "Hatfield account manager", location: "London" },
@@ -107,7 +151,7 @@ test("local and fully remote jobs lead a multi-job stack while preserving feed o
   const fixture = await setup({ jobs });
   const result = await fixture.poll();
   assert.deepEqual(Array.from(result.jobs, (j) => j.jobUrl), [jobs[1], jobs[2], jobs[3], jobs[5], jobs[0]].map((j) => j.jobUrl));
-  assert.equal(fixture.saved["indeed-suggestion-state"].pending.jobs.length, 5);
+  assert.equal(fixture.deliveries()[result.deliveryId].jobs.length, 5);
 });
 
 test("one priority job is enough, and acting on one job preserves the rest of its stack", async () => {
@@ -116,22 +160,22 @@ test("one priority job is enough, and acting on one job preserves the rest of it
   single.saved["applied-job:indeed:fixture111"] = { appliedAt: new Date().toISOString() };
   assert.equal((await single.poll()).jobs.length, 1);
   const fixture = await setup({ jobs });
-  await fixture.poll();
+  const { deliveryId } = await fixture.poll();
   assert.equal((await fixture.send({ type: "ACT_ON_JOB_SUGGESTION", action: "unsuitable", jobUrl: jobs[1].jobUrl })).ok, true);
   assert.equal(fixture.saved["unsuitable-job:indeed:fixture112"].jobUrl, jobs[1].jobUrl);
-  assert.equal(fixture.saved["indeed-suggestion-state"].pending.jobs.length, 1);
-  assert.equal(fixture.saved["indeed-suggestion-state"].pending.jobs[0].jobUrl, jobs[0].jobUrl);
+  assert.equal(fixture.deliveries()[deliveryId].jobs.length, 1);
+  assert.equal(fixture.deliveries()[deliveryId].jobs[0].jobUrl, jobs[0].jobUrl);
   assert.equal((await fixture.act("dismiss")).ok, true);
-  assert.equal(fixture.saved["indeed-suggestion-state"].pending, null);
+  assert.equal(Object.keys(fixture.deliveries()).length, 0);
 });
 
 test("card actions bind to the offered job and tab; each requires a separate explicit choice", async () => {
   for (const action of ["open", "analyse", "unsuitable", "dismiss"]) {
     const fixture = await setup();
-    await fixture.poll();
+    const { deliveryId } = await fixture.poll();
     // Dismissing a stale card may close that local UI but must not consume another tab's offer.
     assert.equal((await fixture.act(action, { ...sender, tab: { id: 8 } })).ok, action === "dismiss");
-    assert.equal(fixture.saved["indeed-suggestion-state"].pending.tabId, sender.tab.id);
+    assert.equal(fixture.deliveries()[deliveryId].tabId, sender.tab.id);
     const answers = await Promise.all([fixture.act(action), fixture.act(action)]);
     assert.equal(answers.filter((r) => r.ok).length, 1);
     assert.equal(fixture.opened.length, action === "open" ? 1 : 0);
@@ -298,7 +342,7 @@ test("an uncertain analysis start is consumed and warns against retrying", async
   const result = await action;
   assert.equal(result.ok, false);
   assert.equal(result.uncertain, true);
-  assert.equal(fixture.saved["indeed-suggestion-state"].pending, null);
+  assert.equal(Object.keys(fixture.deliveries()).length, 0);
   assert.equal(fixture.submissions.length, 0);
 });
 
@@ -308,7 +352,7 @@ test("analysis actions return the accepted submission for status tracking", asyn
   const response = await fixture.act("analyse");
   assert.equal(response.submission.id, "submission-1");
   assert.equal(response.submission.status, "submitting");
-  assert.equal(fixture.saved["indeed-suggestion-state"].pending, null);
+  assert.equal(Object.keys(fixture.deliveries()).length, 0);
 });
 
 
